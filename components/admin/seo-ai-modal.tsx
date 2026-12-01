@@ -18,6 +18,7 @@ import {
   summarizeScore,
   scoreInputFromFields,
   type SeoFields,
+  type SeoScoreContext,
 } from "@/lib/seo/score"
 import { RichTextEditor } from "@/components/admin/rich-text-editor"
 import { sanitizeRichText } from "@/lib/sanitize-html"
@@ -35,7 +36,6 @@ const FIELD_DEFS: FieldDef[] = [
   { key: "seoKeyword", label: "Focus Keyword" },
   { key: "seoTitle", label: "SEO Title" },
   { key: "seoMetaDescription", label: "Meta Description", multiline: true },
-  { key: "seoSlug", label: "URL Slug" },
   { key: "seoHighlights", label: "Highlights (one per line)", multiline: true, array: true },
   { key: "seoBody", label: "Body Content", multiline: true },
 ]
@@ -51,12 +51,16 @@ export interface SeoAiModalCache {
   hasImage: boolean
   choices: Record<string, Choice>
   manual: Record<string, string>
+  /** Pages that already target the AI's keyphrase (empty when it's unique). */
+  conflicts?: string[]
 }
 
 interface Props {
   tripId: string
   image: string
   current: SeoFields
+  /** Live slug + other pages' keyphrases, so the score matches the server's. */
+  scoreContext?: SeoScoreContext
   cache?: SeoAiModalCache | null
   onCache?: (cache: SeoAiModalCache | null) => void
   onClose: () => void
@@ -143,8 +147,12 @@ function textToField(def: FieldDef, text: string): string[] | string {
   return text
 }
 
-export function SeoAiModal({ tripId, image, current, cache, onCache, onClose, onSaved }: Props) {
+export function SeoAiModal({ tripId, image, current, scoreContext, cache, onCache, onClose, onSaved }: Props) {
   const [loading, setLoading] = useState(true)
+  const [conflicts, setConflicts] = useState<string[]>(cache?.conflicts ?? [])
+  // The server's context from the last generation wins over the widget's copy.
+  const [serverContext, setServerContext] = useState<SeoScoreContext | null>(null)
+  const ctx = useMemo<SeoScoreContext>(() => serverContext ?? scoreContext ?? {}, [serverContext, scoreContext])
   const [error, setError] = useState<string | null>(null)
   const [ai, setAi] = useState<SeoFields | null>(null)
   const [hasImage, setHasImage] = useState(!!image)
@@ -166,6 +174,8 @@ export function SeoAiModal({ tripId, image, current, cache, onCache, onClose, on
       if (!res.ok) throw new Error(data?.error || "Failed to generate SEO suggestions.")
       const aiFields = data.fields as SeoFields
       setAi(aiFields)
+      setConflicts(Array.isArray(data.keywordConflicts) ? data.keywordConflicts.map(String) : [])
+      if (data.scoreContext && typeof data.scoreContext === "object") setServerContext(data.scoreContext as SeoScoreContext)
       setHasImage(!!data.hasImage)
       // Default every field to AI; seed manual inputs with the AI text.
       const initChoices: Record<string, Choice> = {}
@@ -202,8 +212,8 @@ export function SeoAiModal({ tripId, image, current, cache, onCache, onClose, on
   // (unmounts), so a later reopen can rehydrate without regenerating.
   const snapshotRef = useRef<SeoAiModalCache | null>(cache ?? null)
   useEffect(() => {
-    snapshotRef.current = ai ? { ai, hasImage, choices, manual } : null
-  }, [ai, hasImage, choices, manual])
+    snapshotRef.current = ai ? { ai, hasImage, choices, manual, conflicts } : null
+  }, [ai, hasImage, choices, manual, conflicts])
   useEffect(() => {
     return () => { onCache?.(snapshotRef.current) }
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -232,12 +242,12 @@ export function SeoAiModal({ tripId, image, current, cache, onCache, onClose, on
   }, [choices, manual, ai, current])
 
   const currentScore = useMemo(
-    () => summarizeScore(computeSeoSections(scoreInputFromFields(current, image))),
-    [current, image],
+    () => summarizeScore(computeSeoSections(scoreInputFromFields(current, image, ctx))),
+    [current, image, ctx],
   )
   const projected = useMemo(
-    () => summarizeScore(computeSeoSections(scoreInputFromFields(chosen, image))),
-    [chosen, image],
+    () => summarizeScore(computeSeoSections(scoreInputFromFields(chosen, image, ctx))),
+    [chosen, image, ctx],
   )
 
   async function handleSave() {
@@ -323,6 +333,16 @@ export function SeoAiModal({ tripId, image, current, cache, onCache, onClose, on
                 <div className="flex items-start gap-2 rounded-lg border border-amber-300/60 bg-amber-50 px-3 py-2 text-[12px] text-amber-800 dark:border-amber-500/30 dark:bg-amber-500/10 dark:text-amber-300">
                   <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
                   <span>This trip has no image. Two image-based checks (alt text & rich media) will stay unchecked, capping the score below 100 until you add one.</span>
+                </div>
+              )}
+
+              {conflicts.length > 0 && (
+                <div className="flex items-start gap-2 rounded-lg border border-red-300/60 bg-red-50 px-3 py-2 text-[12px] text-red-800 dark:border-red-500/30 dark:bg-red-500/10 dark:text-red-300">
+                  <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
+                  <span>
+                    The suggested keyword is already targeted by {conflicts.join(", ")}. Pages targeting the same search
+                    compete with each other — edit the keyword below or click Regenerate.
+                  </span>
                 </div>
               )}
 

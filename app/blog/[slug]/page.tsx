@@ -8,6 +8,7 @@ import { dbGetPostBySlugAny, dbListTrips } from "@/lib/db/queries"
 import { getSession } from "@/lib/auth"
 import { sanitizeRichText } from "@/lib/sanitize-html"
 import { markdownToHtml, looksLikeHtml } from "@/lib/markdown"
+import { demoteH1 } from "@/lib/seo/score"
 import { buildTripSlugMap, rewriteTripLinksToSlugs, type TripSlugRef } from "@/lib/blog-trip-links"
 import type { Metadata } from "next"
 import { getRequestLocale } from "@/lib/i18n/server-locale"
@@ -148,7 +149,9 @@ export default async function BlogPostPage({ params }: Props) {
       console.error(`[blog/${slug}] trip-link slug normalization failed:`, e)
     }
   }
-  const bodyHtml = sanitizeRichText(rawHtml)
+  // The post title is the page's only H1; a body H1 (legacy/AI content) would
+  // otherwise be stripped to unstyled text by the sanitizer — keep it as an H2.
+  const bodyHtml = sanitizeRichText(demoteH1(rawHtml))
 
   const canonical = `${BASE}/blog/${post.slug}`
   const datePublished = post.publishedAt ?? (post.created_at ? new Date(post.created_at).toISOString() : null)

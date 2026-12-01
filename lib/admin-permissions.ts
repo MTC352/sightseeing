@@ -151,6 +151,8 @@ const ROUTE_RULES: { prefix: string; keys: PermissionKey[] }[] = [
   { prefix: "/api/admin/seo-fix", keys: ["implementation"] },
   // Per-trip AI SEO optimizer — lives on the trip edit page (Trips section).
   { prefix: "/api/admin/seo-generate", keys: ["trips"] },
+  // Site-wide keyphrase list for the optimizer's "previously used" check.
+  { prefix: "/api/admin/seo-keyphrases", keys: ["trips"] },
   // Per-trip AI itinerary generator — lives on the trip edit page (Trips section).
   { prefix: "/api/admin/itinerary-generate", keys: ["trips"] },
   // Docs

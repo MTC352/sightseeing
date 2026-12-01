@@ -22,7 +22,7 @@
  */
 
 import React, {
-  createContext, useCallback, useContext, useMemo, useRef, useState,
+  createContext, useCallback, useContext, useEffect, useMemo, useRef, useState,
 } from "react"
 import { useRouter } from "next/navigation"
 import {
@@ -32,7 +32,7 @@ import Link from "next/link"
 import { cn } from "@/lib/utils"
 import {
   computeSeoSections, summarizeScore, scoreInputFromFields, stripHtml,
-  type SeoFields,
+  type SeoFields, type SeoScoreContext,
 } from "@/lib/seo/score"
 import { sanitizeRichText } from "@/lib/sanitize-html"
 
@@ -48,6 +48,10 @@ export interface QuickSeoJob {
   hasImage?: boolean
   score?: number
   error?: string
+  /** Live slug + other pages' keyphrases returned by the generator. */
+  scoreContext?: SeoScoreContext
+  /** Pages already targeting the generated keyphrase (empty when unique). */
+  conflicts?: string[]
 }
 
 interface StartTarget {
@@ -75,6 +79,10 @@ export function useQuickSeo(): QuickSeoContextValue {
 export function QuickSeoProvider({ children }: { children: React.ReactNode }) {
   const router = useRouter()
   const [jobs, setJobs] = useState<Record<string, QuickSeoJob>>({})
+  // Mirror of `jobs` for runGeneration, which must see keyphrases chosen by
+  // sibling jobs in this batch (they aren't saved yet, so the DB can't know).
+  const jobsRef = useRef(jobs)
+  useEffect(() => { jobsRef.current = jobs }, [jobs])
   const [startTarget, setStartTarget] = useState<StartTarget | null>(null)
   const [autosave, setAutosave] = useState(false)
   const [reviewId, setReviewId] = useState<string | null>(null)
@@ -108,24 +116,29 @@ export function QuickSeoProvider({ children }: { children: React.ReactNode }) {
     const { tripId } = job
     if (inflight.current.has(tripId)) return
     inflight.current.add(tripId)
+    const batchKeywords = Object.values(jobsRef.current)
+      .filter((j) => j.tripId !== tripId && j.status !== "error" && j.fields?.seoKeyword)
+      .map((j) => (j.fields as SeoFields).seoKeyword)
     try {
       const res = await fetch("/api/admin/seo-generate", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ tripId }),
+        body: JSON.stringify({ tripId, batchKeywords }),
       })
       const data = await res.json().catch(() => ({}))
       if (!res.ok) throw new Error(data?.error || "Failed to generate SEO suggestions.")
       const fields = data.fields as SeoFields
       const hasImage = !!data.hasImage
+      const scoreContext = (data.scoreContext ?? undefined) as SeoScoreContext | undefined
+      const conflicts = Array.isArray(data.keywordConflicts) ? data.keywordConflicts.map(String) : []
 
       if (job.autosave) {
-        patchJob(tripId, { fields, hasImage, status: "saving" })
+        patchJob(tripId, { fields, hasImage, scoreContext, conflicts, status: "saving" })
         const score = await persist(tripId, fields)
         patchJob(tripId, { status: "accepted", score: typeof score === "number" ? score : undefined })
         router.refresh()
       } else {
-        patchJob(tripId, { fields, hasImage, status: "ready" })
+        patchJob(tripId, { fields, hasImage, scoreContext, conflicts, status: "ready" })
       }
     } catch (e) {
       patchJob(tripId, { status: "error", error: e instanceof Error ? e.message : "Something went wrong." })
@@ -287,7 +300,7 @@ const REVIEW_ROWS: { key: keyof SeoFields; label: string; html?: boolean; array?
   { key: "seoKeyword", label: "Focus Keyword" },
   { key: "seoTitle", label: "SEO Title" },
   { key: "seoMetaDescription", label: "Meta Description" },
-  { key: "seoSlug", label: "URL Slug" },
+  { key: "seoSlug", label: "URL Slug (live — never changed)" },
   { key: "seoHighlights", label: "Highlights", array: true },
   { key: "seoBody", label: "Body Content", html: true },
 ]
@@ -302,8 +315,8 @@ function QuickSeoReviewModal({
 }) {
   const fields = job.fields as SeoFields
   const projected = useMemo(
-    () => summarizeScore(computeSeoSections(scoreInputFromFields(fields, job.tripImage))),
-    [fields, job.tripImage],
+    () => summarizeScore(computeSeoSections(scoreInputFromFields(fields, job.tripImage, job.scoreContext))),
+    [fields, job.tripImage, job.scoreContext],
   )
   const saving = job.status === "saving"
 
@@ -341,6 +354,12 @@ function QuickSeoReviewModal({
             <div className="flex items-start gap-2 rounded-lg border border-amber-300/60 bg-amber-50 px-3 py-2 text-[12px] text-amber-800 dark:border-amber-500/30 dark:bg-amber-500/10 dark:text-amber-300">
               <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
               <span>This trip has no image — two image checks stay unchecked, capping the score below 100.</span>
+            </div>
+          )}
+          {(job.conflicts?.length ?? 0) > 0 && (
+            <div className="flex items-start gap-2 rounded-lg border border-red-300/60 bg-red-50 px-3 py-2 text-[12px] text-red-800 dark:border-red-500/30 dark:bg-red-500/10 dark:text-red-300">
+              <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
+              <span>The keyword is already targeted by {job.conflicts!.join(", ")}. Discard and regenerate, or change it on the trip page.</span>
             </div>
           )}
           {REVIEW_ROWS.map((row) => {

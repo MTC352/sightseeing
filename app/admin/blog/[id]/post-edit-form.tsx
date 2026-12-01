@@ -107,12 +107,68 @@ interface MilestoneItem { id: string; label: string; status: MilestoneStatus }
 const MILESTONE_DEFS: Omit<MilestoneItem, "status">[] = [
   { id: "init",    label: "Initializing content structure" },
   { id: "writing", label: "Writing SEO-optimized article" },
-  { id: "seo",     label: "SEO & AEO optimization applied" },
+  { id: "seo",     label: "SEO check (keyword stuffing, competing pages)" },
   { id: "image",   label: "Generating cover image" },
   { id: "ready",   label: "Content ready" },
 ]
 
 const CATEGORIES = ["Travel Tips", "Food & Drink", "Outdoor & Nature", "Wine & Culture", "Family Travel", "Day Trips", "Photography", "Events"]
+
+// ── SEO check panel ───────────────────────────────────────────────────────────
+
+/** Shape of the generator's `seo-check` event (lib/seo/blog-check.ts). */
+interface BlogSeoReportView {
+  focusKeyphrase: string
+  words: number
+  keyphraseCount: number
+  density: number
+  issues: { id: string; message: string }[]
+  competing: { kind: string; label: string; href?: string }[]
+  fixes: string[]
+}
+
+function SeoCheckPanel({ report, checkedAgainstSite }: { report: BlogSeoReportView; checkedAgainstSite: boolean }) {
+  const ok = report.issues.length === 0
+  return (
+    <div className={cn(
+      "rounded-xl border p-4 text-[12px]",
+      ok ? "border-emerald-500/20 bg-emerald-500/5" : "border-amber-500/30 bg-amber-500/5",
+    )} data-testid="blog-seo-check">
+      <p className="mb-2 text-[10px] font-semibold uppercase tracking-wider text-muted-foreground">SEO check</p>
+      <p className="mb-2 text-foreground">
+        Focus keyphrase: <span className="font-semibold">{report.focusKeyphrase || "— none —"}</span>
+        {report.focusKeyphrase && (
+          <span className="text-muted-foreground"> · used {report.keyphraseCount}× in {report.words} words ({report.density.toFixed(1)}%)</span>
+        )}
+      </p>
+      {report.fixes.length > 0 && (
+        <ul className="mb-2 space-y-1">
+          {report.fixes.map((f) => (
+            <li key={f} className="flex items-start gap-1.5 text-muted-foreground">
+              <CheckCircle2 className="mt-px h-3.5 w-3.5 shrink-0 text-emerald-500" />Auto-fixed: {f}
+            </li>
+          ))}
+        </ul>
+      )}
+      {ok ? (
+        <p className="flex items-center gap-1.5 text-emerald-700 dark:text-emerald-400">
+          <CheckCircle2 className="h-3.5 w-3.5" /> No keyword stuffing and no competing pages found.
+        </p>
+      ) : (
+        <ul className="space-y-1">
+          {report.issues.map((i, n) => (
+            <li key={`${i.id}-${n}`} className="flex items-start gap-1.5 text-foreground">
+              <AlertCircle className="mt-px h-3.5 w-3.5 shrink-0 text-amber-500" />{i.message}
+            </li>
+          ))}
+        </ul>
+      )}
+      {!checkedAgainstSite && (
+        <p className="mt-2 text-muted-foreground">Couldn&apos;t load other pages, so competing pages weren&apos;t checked.</p>
+      )}
+    </div>
+  )
+}
 
 // ── Milestone icon ────────────────────────────────────────────────────────────
 
@@ -303,6 +359,7 @@ export function PostEditForm({ post }: { post: AdminPost | null }) {
     title: string; slug: string; excerpt: string; readTime: string
   } | null>(null)
   const [showPreview,      setShowPreview]       = useState(false)
+  const [seoReport,        setSeoReport]         = useState<{ report: BlogSeoReportView; checkedAgainstSite: boolean } | null>(null)
   const [showCoverPreview, setShowCoverPreview]  = useState(false)
 
   const streamRef = useRef<AbortController | null>(null)
@@ -337,6 +394,17 @@ export function PostEditForm({ post }: { post: AdminPost | null }) {
       case "chunk":
         setGeneratedContent((prev) => prev + (event.text as string))
         break
+      case "body":
+        // Server-side SEO clean-up (H1 → H2, unbolded keyphrase) replaces the
+        // streamed text so Preview/Apply use the cleaned article.
+        setGeneratedContent((event.content as string) ?? "")
+        break
+      case "seo-check":
+        setSeoReport({
+          report: event.report as BlogSeoReportView,
+          checkedAgainstSite: event.checkedAgainstSite !== false,
+        })
+        break
       case "image":
         setGeneratedImage(event.url as string)
         break
@@ -366,13 +434,14 @@ export function PostEditForm({ post }: { post: AdminPost | null }) {
     setGeneratedContent("")
     setGeneratedImage("")
     setGeneratedMeta(null)
+    setSeoReport(null)
     setMilestones(MILESTONE_DEFS.map((m) => ({ ...m, status: "pending" })))
 
     try {
       const res = await fetch("/api/admin/generate-blog", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ topic: aiTopic, category: form.category }),
+        body: JSON.stringify({ topic: aiTopic, category: form.category, postId: post?.id }),
         signal: ctrl.signal,
       })
 
@@ -735,6 +804,11 @@ export function PostEditForm({ post }: { post: AdminPost | null }) {
                       ))}
                     </div>
                   </div>
+                )}
+
+                {/* ── SEO check (after generation) ──────────────────────── */}
+                {seoReport && !generating && (
+                  <SeoCheckPanel report={seoReport.report} checkedAgainstSite={seoReport.checkedAgainstSite} />
                 )}
 
                 {/* ── Streaming preview (live) ──────────────────────────── */}

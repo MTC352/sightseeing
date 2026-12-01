@@ -5,6 +5,7 @@ import { resolvePolicy, isFieldEditable, TRIP_FIELDS, type TripFieldPolicy } fro
 import { requirePermission } from "@/lib/auth-server"
 import { logActivity } from "@/lib/activity-log"
 import { liveScoreForTrip } from "@/lib/seo/score"
+import { loadSiteKeyphrases } from "@/lib/seo/site-keyphrases"
 import { syncGoogleRatingForTrip } from "@/lib/google-rating-sync"
 
 function isUnauthorized(err: unknown): boolean {
@@ -123,7 +124,8 @@ export async function PATCH(req: Request, { params }: { params: Promise<{ id: st
     // the stored number always matches what the optimizer shows.
     let finalTrip = updated as Record<string, unknown>
     if (finalTrip.seoOptimizedAt) {
-      const freshScore = liveScoreForTrip(finalTrip)
+      const siteKeyphrases = await loadSiteKeyphrases({ excludeTripId: String(finalTrip.id ?? id) })
+      const freshScore = liveScoreForTrip(finalTrip, siteKeyphrases)
       if (freshScore !== finalTrip.seoScore) {
         const rescored = await dbUpdateTrip(id, { seoScore: freshScore })
         if (rescored) finalTrip = rescored as Record<string, unknown>

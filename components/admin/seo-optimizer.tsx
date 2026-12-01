@@ -1,9 +1,11 @@
 "use client"
 
 /**
- * SEO Optimizer — RankMath Pro-style widget for the trip admin edit page.
+ * SEO Optimizer — Yoast-style widget for the trip admin edit page.
  *
- * All 21 checks update live as the user edits any field in the form above.
+ * All checks update live as the user edits any field in the form above. The
+ * keyphrase is matched in any word form (lib/seo/keyphrase.ts), and the
+ * "previously used" check compares against every other page's keyphrase.
  * Descriptions may be plain text OR HTML (rich text editor output) — the
  * optimizer strips HTML before counting words / checking keyword presence.
  */
@@ -17,7 +19,8 @@ import {
 import { cn } from "@/lib/utils"
 import {
   computeSeoSections, summarizeScore, computeStaleness, scoreInputFromFields,
-  stripHtml, wordCount, countOccurrences, type SeoFields, type SeoSection,
+  stripHtml, keyphraseStats, DENSITY_MIN, DENSITY_MAX,
+  type SeoFields, type SeoSection, type SiteKeyphrase,
 } from "@/lib/seo/score"
 import { SeoAiModal, type SeoAiModalCache } from "@/components/admin/seo-ai-modal"
 import { RichTextEditor } from "@/components/admin/rich-text-editor"
@@ -44,12 +47,16 @@ interface Props {
 // live, per-field suggestions in the snippet editor so the admin can see exactly
 // which checks the field they're editing affects.
 const FIELD_CHECK_IDS: Record<string, string[]> = {
-  keyword: ["kw-set"],
-  title: ["kw-in-title", "kw-at-title-start", "title-sentiment", "title-power-word", "title-number"],
+  keyword: ["kw-set", "kw-previously-used"],
+  title: ["kw-in-title", "kw-at-title-start", "title-no-filler"],
   meta: ["kw-in-meta", "meta-length"],
   slug: ["kw-in-url", "url-length"],
-  highlights: ["kw-in-headings", "toc"],
-  body: ["kw-in-intro", "kw-in-content", "content-length", "keyword-density", "external-links", "dofollow-links", "internal-links", "short-paragraphs"],
+  highlights: ["toc"],
+  body: [
+    "kw-in-intro", "kw-in-content", "content-length", "keyword-density", "kw-in-headings",
+    "kw-not-bolded", "single-h1", "competing-links", "external-links", "dofollow-links",
+    "internal-links", "short-paragraphs",
+  ],
 }
 
 // ── Tooltip copy ──────────────────────────────────────────────────────────────
@@ -58,23 +65,25 @@ const TOOLTIPS: Record<string, string> = {
   "kw-in-title":       "Search engines give extra weight to keywords in the title tag. Including your focus keyword signals relevance.",
   "kw-in-meta":        "The meta description appears in search results. Having your keyword helps searchers recognise your content as relevant.",
   "meta-length":       "Aim for a 120–160 character meta description — long enough to be descriptive, short enough that Google won't truncate it.",
-  "kw-in-url":         "URLs with keywords are more readable and carry slight SEO weight. Use hyphens to separate words.",
-  "kw-in-intro":       "Mentioning your keyword in the first 100 characters signals its importance to search engines.",
-  "kw-in-content":     "Your focus keyword should appear naturally at least once throughout the body of your content.",
-  "content-length":    "Longer, more comprehensive content tends to rank higher. Aim for 600 or more words.",
-  "kw-in-headings":    "Keywords in subheadings (H2/H3) help search engines understand the structure of your content.",
+  "kw-in-url":         "Checked against the trip's LIVE URL. Never change the URL of a published trip for SEO — choose a keyword that fits the existing URL instead.",
+  "kw-in-intro":       "Mentioning your keyword in the first paragraph tells readers and search engines what the page is about.",
+  "kw-in-content":     "Your focus keyword should appear naturally in the body. Any word form and word order counts.",
+  "content-length":    "Trip pages need enough real detail (route, stops, departure point, duration, languages) — at least 300 words. Never pad.",
+  "kw-in-headings":    "Use the keyword in some of your H2/H3 subheadings (30–75%) — not in every one.",
   "image-alt":         "Alt text on images helps search engines index visual content and improves accessibility.",
-  "keyword-density":   "Keyword density between 0.5–2.5% is ideal. Too little won't help; too much looks spammy.",
+  "keyword-density":   "Counted per sentence, any word form. 0.5–3% is natural; more than that reads as keyword stuffing.",
   "url-length":        "Short, descriptive URLs are easier to read, share, and understand by search engines.",
   "external-links":    "Linking to authoritative external sources adds credibility and helps search engines understand context.",
   "dofollow-links":    "DoFollow links pass link equity. Make sure your external links aren't set to nofollow unnecessarily.",
   "internal-links":    "Internal links help search engines discover more of your site and distribute link equity.",
   "kw-set":            "A focus keyword lets you target a specific search query and drives all keyword-based checks.",
-  "kw-at-title-start": "Having your keyword at the beginning of the title gives it more SEO weight.",
-  "title-sentiment":   "Emotional words (positive or negative) increase click-through rates from search results.",
-  "title-power-word":  "Power words like 'Ultimate', 'Best', or 'Essential' make titles more compelling and clickable.",
-  "title-number":      "Numbers in titles attract attention and suggest specific, structured content (e.g. 'Top 5 Spots').",
-  "toc":               "Structured sections or a table of contents improve UX and help search engines understand hierarchy.",
+  "kw-at-title-start": "Having your keyword in the first half of the title gives it more SEO weight.",
+  "title-no-filler":   "Words like 'Ultimate', 'Best' or 'Unforgettable' and years add nothing searchers type and date the page. Use real trip details instead.",
+  "kw-previously-used":"Two pages targeting the same keyword compete with each other in Google. Each trip, category and blog post should target its own search.",
+  "competing-links":   "A link whose text is your focus keyword tells Google that the OTHER page is about this keyword.",
+  "single-h1":         "The page template already renders the trip name as the only H1. Use H2/H3 in the body.",
+  "kw-not-bolded":     "Bolding the keyword again and again is a classic keyword-stuffing signal. Bold only important practical facts.",
+  "toc":               "At least 3 highlights give the page scannable structure.",
   "short-paragraphs":  "Short paragraphs (3-4 sentences) are easier to read, especially on mobile, and improve engagement.",
   "rich-media":        "Images and videos improve engagement metrics which can positively impact search rankings.",
 }
@@ -90,9 +99,25 @@ function scoreColors(score: number) {
 // ── Component ─────────────────────────────────────────────────────────────────
 
 export function SEOOptimizer({ tripData, onApplyOptimization }: Props) {
-  const permalink   = tripData.permalink ?? tripData.id ?? ""
+  // The LIVE public slug. (`permalink` holds a booking URL, not a slug.) The
+  // optimizer never changes it — URL changes happen in the trip editor, which
+  // keeps the old URL as a redirect.
+  const liveSlug    = tripData.slug || tripData.id || ""
   const image       = tripData.image ?? ""
-  const url         = `https://sightseeing.lu/trip/${permalink}`
+  const url         = `https://sightseeing.lu/trip/${liveSlug}`
+
+  // Keyphrases claimed by other trips/categories/posts, for the "previously
+  // used" check. Undefined until loaded (the check is left out meanwhile).
+  const [siteKeyphrases, setSiteKeyphrases] = useState<SiteKeyphrase[] | undefined>(undefined)
+  useEffect(() => {
+    if (!tripData.id) return
+    let cancelled = false
+    fetch(`/api/admin/seo-keyphrases?tripId=${encodeURIComponent(tripData.id)}`)
+      .then((r) => (r.ok ? r.json() : null))
+      .then((d) => { if (!cancelled && Array.isArray(d?.siteKeyphrases)) setSiteKeyphrases(d.siteKeyphrases) })
+      .catch(() => {})
+    return () => { cancelled = true }
+  }, [tripData.id])
 
   // Local editable playground state. Seeds prefer the persisted seo_* columns,
   // then fall back to live form fields (so a never-optimised trip still scores).
@@ -121,7 +146,6 @@ export function SEOOptimizer({ tripData, onApplyOptimization }: Props) {
   // the freshly-persisted SEO without a full page reload.
   const [bodyOverlay,       setBodyOverlay]       = useState<string | null>(tripData.seoBody ?? null)
   const [highlightsOverlay, setHighlightsOverlay] = useState<string[] | null>(tripData.seoHighlights ?? null)
-  const [slugOverlay,       setSlugOverlay]       = useState<string | null>(tripData.seoSlug ?? null)
   const [optimizedOverlay,  setOptimizedOverlay]  = useState<string | null>(tripData.seoOptimizedAt ?? null)
   const [scoreOverlay,      setScoreOverlay]      = useState<number | null>(tripData.seoScore ?? null)
 
@@ -144,21 +168,23 @@ export function SEOOptimizer({ tripData, onApplyOptimization }: Props) {
     seoMetaDescription: metaDesc,
     seoBody: bodyOverlay ?? tripData.seoBody ?? tripData.description ?? "",
     seoHighlights: highlightsOverlay ?? tripData.seoHighlights ?? tripData.highlights ?? [],
-    seoSlug: slugOverlay ?? tripData.seoSlug ?? permalink,
-  }), [focusKeyword, seoTitle, metaDesc, bodyOverlay, highlightsOverlay, slugOverlay,
+    seoSlug: liveSlug,
+  }), [focusKeyword, seoTitle, metaDesc, bodyOverlay, highlightsOverlay,
        tripData.seoBody, tripData.description, tripData.seoHighlights, tripData.highlights,
-       tripData.seoSlug, permalink])
+       liveSlug])
 
-  // Density read-out for the focus-keyword panel.
-  const plainText = useMemo(() => stripHtml(liveFields.seoBody), [liveFields.seoBody])
-  const words   = useMemo(() => wordCount(plainText), [plainText])
-  const kwCount = useMemo(() => countOccurrences(plainText, focusKeyword.toLowerCase().trim()), [plainText, focusKeyword])
-  const density = words > 0 ? (kwCount / words) * 100 : 0
+  // Density read-out for the focus-keyword panel (per sentence, any word form).
+  const { words, count: kwCount, density } = useMemo(
+    () => keyphraseStats(focusKeyword.trim(), liveFields.seoBody),
+    [focusKeyword, liveFields.seoBody],
+  )
+  const densityOk = density >= DENSITY_MIN && density <= DENSITY_MAX
 
   // ── All checks (recomputed instantly on any change) ───────────────────────
+  const scoreContext = useMemo(() => ({ liveSlug, siteKeyphrases }), [liveSlug, siteKeyphrases])
   const sections: SeoSection[] = useMemo(
-    () => computeSeoSections(scoreInputFromFields(liveFields, image)),
-    [liveFields, image],
+    () => computeSeoSections(scoreInputFromFields(liveFields, image, scoreContext)),
+    [liveFields, image, scoreContext],
   )
   const { passingCount, totalCount, score } = useMemo(() => summarizeScore(sections), [sections])
 
@@ -223,7 +249,6 @@ export function SEOOptimizer({ tripData, onApplyOptimization }: Props) {
     if (dirty.has("seoKeyword"))         payload.seoKeyword = liveFields.seoKeyword
     if (dirty.has("seoTitle"))           payload.seoTitle = liveFields.seoTitle
     if (dirty.has("seoMetaDescription")) payload.seoMetaDescription = liveFields.seoMetaDescription
-    if (dirty.has("seoSlug"))            payload.seoSlug = liveFields.seoSlug
     if (dirty.has("seoHighlights"))      payload.seoHighlights = liveFields.seoHighlights
     if (dirty.has("seoBody"))            payload.seoBody = liveFields.seoBody
 
@@ -244,7 +269,6 @@ export function SEOOptimizer({ tripData, onApplyOptimization }: Props) {
       setMetaDesc(saved.seoMetaDescription ?? "")
       setBodyOverlay(saved.seoBody ?? "")
       setHighlightsOverlay(saved.seoHighlights ?? [])
-      setSlugOverlay(saved.seoSlug ?? "")
       setOptimizedOverlay(data.seoOptimizedAt ?? new Date().toISOString())
       if (typeof data.score === "number") setScoreOverlay(data.score)
       setDirty(new Set())
@@ -345,7 +369,7 @@ export function SEOOptimizer({ tripData, onApplyOptimization }: Props) {
           <div className="mt-2 flex items-center gap-3 text-[10px]">
             <span className="text-muted-foreground">
               Density:{" "}
-              <span className={cn("font-semibold", density >= 0.5 && density <= 2.5 ? "text-emerald-500" : "text-amber-500")}>
+              <span className={cn("font-semibold", densityOk ? "text-emerald-500" : "text-amber-500")}>
                 {density.toFixed(1)}%
               </span>
             </span>
@@ -356,10 +380,9 @@ export function SEOOptimizer({ tripData, onApplyOptimization }: Props) {
             <span className="text-muted-foreground/40">·</span>
             <span className={cn("font-semibold",
               density === 0 ? "text-red-400" :
-              density >= 0.5 && density <= 2.5 ? "text-emerald-500" :
-              density < 0.5 ? "text-amber-500" : "text-amber-500"
+              densityOk ? "text-emerald-500" : "text-amber-500"
             )}>
-              {density === 0 ? "Not found" : density >= 0.5 && density <= 2.5 ? "Good density" : density < 0.5 ? "Too low" : "Too high"}
+              {density === 0 ? "Not found" : densityOk ? "Good density" : density < DENSITY_MIN ? "Too low" : "Too high — keyword stuffing"}
             </span>
           </div>
         ) : (
@@ -451,14 +474,16 @@ export function SEOOptimizer({ tripData, onApplyOptimization }: Props) {
 
             {/* URL Slug */}
             <div>
-              <label className="mb-1 block text-[11px] font-medium text-muted-foreground">URL Slug</label>
+              <label className="mb-1 block text-[11px] font-medium text-muted-foreground">URL Slug (live)</label>
               <input
                 type="text"
                 value={liveFields.seoSlug}
-                onChange={(e) => { setSlugOverlay(e.target.value); markDirty("seoSlug") }}
-                placeholder="url-slug"
-                className="w-full rounded-lg border border-border bg-background px-3 py-2 text-sm text-foreground placeholder:text-muted-foreground/40 focus:border-primary/50 focus:outline-none focus:ring-1 focus:ring-primary/30"
+                readOnly
+                className="w-full cursor-not-allowed rounded-lg border border-border bg-secondary/40 px-3 py-2 text-sm text-muted-foreground"
               />
+              <p className="mt-1 text-[10px] text-muted-foreground">
+                The optimizer never changes a published trip&apos;s URL. Pick a keyword that fits it.
+              </p>
               <FieldChecks field="slug" />
             </div>
 
@@ -589,6 +614,7 @@ export function SEOOptimizer({ tripData, onApplyOptimization }: Props) {
           tripId={tripData.id}
           image={image}
           current={liveFields}
+          scoreContext={scoreContext}
           cache={aiModalCache}
           onCache={setAiModalCache}
           onClose={() => setShowAiModal(false)}
@@ -598,7 +624,6 @@ export function SEOOptimizer({ tripData, onApplyOptimization }: Props) {
             setMetaDesc(result.fields.seoMetaDescription ?? "")
             setBodyOverlay(result.fields.seoBody ?? "")
             setHighlightsOverlay(result.fields.seoHighlights ?? [])
-            setSlugOverlay(result.fields.seoSlug ?? "")
             setOptimizedOverlay(result.seoOptimizedAt)
             if (typeof result.score === "number") setScoreOverlay(result.score)
             setEditSnippet(true) // lock auto-sync so persisted SEO isn't overwritten by form fields

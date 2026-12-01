@@ -1,33 +1,57 @@
 /**
  * lib/seo/score.ts
  *
- * Single source of truth for the trip SEO scoring engine (the "21 checks")
- * plus the deterministic field fixers and staleness tracking used by:
+ * Single source of truth for the trip SEO scoring engine plus the
+ * deterministic field fixers and staleness tracking used by:
  *   - components/admin/seo-optimizer.tsx          (live widget)
  *   - components/admin/seo-ai-modal.tsx           (AI comparison modal)
- *   - app/api/admin/seo-generate/route.ts         (AI generation + auto-fix)
+ *   - components/admin/quick-seo-context.tsx      (bulk "Quick SEO" review)
+ *   - app/api/admin/seo-generate/route.ts         (AI generation + post-fix)
  *   - app/api/admin/trips/[id]/seo/route.ts       (persist + score + hashes)
+ *
+ * The checks follow Yoast's model, not RankMath's: the keyphrase is matched in
+ * any word form (lib/seo/keyphrase.ts), density is counted per sentence, and
+ * there are no "power word / sentiment word / number in title" rules — those
+ * produced filler titles and keyword stuffing. Anti-cannibalisation checks
+ * stop two pages targeting the same search.
  *
  * Everything here is PURE (no DB, no React) so it runs identically on the
  * client and the server. Keep it framework-free.
  */
 
+import {
+  countKeyphrase,
+  keyphraseInSlug,
+  keyphraseInText,
+  keyphraseKey,
+  keyphraseNearStart,
+  keyphraseStems,
+  tokenize,
+} from "./keyphrase"
+
 // ── Word lists ────────────────────────────────────────────────────────────────
 
-export const POWER_WORDS = new Set([
-  "ultimate", "proven", "powerful", "essential", "best", "top", "complete",
-  "definitive", "comprehensive", "exclusive", "premium", "incredible", "master",
-  "revolutionary", "effective", "expert", "leading", "premier", "outstanding",
-  "remarkable", "exceptional", "unbeatable", "advanced", "professional",
-])
+/**
+ * Filler words banned from SEO titles. They add nothing a searcher types and
+ * were exactly what the old RankMath "power/sentiment word" rules injected.
+ * The generator prompt names the same list (prompt words = scorer words).
+ */
+export const BANNED_TITLE_WORDS = [
+  "ultimate", "best", "essential", "premium", "exclusive", "complete", "definitive",
+  "unforgettable", "breathtaking", "stunning", "magical", "iconic", "amazing",
+  "spectacular", "remarkable", "exceptional", "outstanding", "authentic",
+  "incredible", "perfect", "wonderful", "magnificent", "extraordinary",
+]
+const BANNED_TITLE_SET = new Set(BANNED_TITLE_WORDS)
 
-export const SENTIMENT_WORDS = new Set([
-  "beautiful", "stunning", "breathtaking", "unforgettable", "incredible", "amazing",
-  "wonderful", "magnificent", "spectacular", "unique", "exciting", "thrilling",
-  "fascinating", "charming", "lovely", "exceptional", "extraordinary", "outstanding",
-  "superb", "fantastic", "perfect", "delightful", "remarkable", "memorable",
-  "scenic", "authentic", "iconic", "vibrant", "magical",
-])
+/** Minimum body length (words) for a trip page. Tours are product pages. */
+export const CONTENT_MIN_WORDS = 300
+/** Keyphrase density window (%), counted per sentence. */
+export const DENSITY_MIN = 0.5
+export const DENSITY_MAX = 3
+/** Share of H2–H4 subheadings that should contain the keyphrase. */
+export const SUBHEADING_MIN_SHARE = 0.3
+export const SUBHEADING_MAX_SHARE = 0.75
 
 // ── Pure text helpers ─────────────────────────────────────────────────────────
 
@@ -49,6 +73,22 @@ export function stripHtml(html: string): string {
     .trim()
 }
 
+/**
+ * Plain text for keyphrase counting: like stripHtml, but every block element
+ * (paragraph, list item, heading) ends on a line break so per-sentence
+ * counting never merges a heading into the next paragraph.
+ */
+export function htmlToSentenceText(html: string): string {
+  if (!html) return ""
+  return html
+    .replace(/<\/(p|li|h[1-6]|div|blockquote)>/gi, "\n")
+    .replace(/<br\s*\/?>/gi, "\n")
+    .split("\n")
+    .map(stripHtml)
+    .filter(Boolean)
+    .join("\n")
+}
+
 /** Extract paragraph-level text blocks (for the short-paragraph check). */
 export function getParagraphs(html: string): string[] {
   if (html.includes("<p")) {
@@ -59,22 +99,74 @@ export function getParagraphs(html: string): string[] {
   return html.split(/\n\n+/).filter(Boolean)
 }
 
+/** Text of every H2–H4 subheading in an HTML body. */
+export function getSubheadings(html: string): string[] {
+  return [...(html || "").matchAll(/<h([2-4])[^>]*>([\s\S]*?)<\/h\1>/gi)]
+    .map((m) => stripHtml(m[2]))
+    .filter(Boolean)
+}
+
+/** Visible text of every link in an HTML body. */
+function getAnchorTexts(html: string): string[] {
+  return [...(html || "").matchAll(/<a\b[^>]*>([\s\S]*?)<\/a>/gi)].map((m) => stripHtml(m[1])).filter(Boolean)
+}
+
+/** Text of every bold run (<strong>/<b>) in an HTML body. */
+function getBoldTexts(html: string): string[] {
+  return [...(html || "").matchAll(/<(strong|b)\b[^>]*>([\s\S]*?)<\/\1>/gi)].map((m) => stripHtml(m[2])).filter(Boolean)
+}
+
 export function wordCount(text: string): number {
   return text.trim() === "" ? 0 : text.trim().split(/\s+/).length
 }
 
-export function countOccurrences(text: string, kw: string): number {
-  if (!kw || !text) return 0
-  const re = new RegExp(kw.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "gi")
-  return (text.match(re) ?? []).length
+/** Body word count, keyphrase occurrences (per sentence) and density %. */
+export function keyphraseStats(keyword: string, html: string): { words: number; count: number; density: number } {
+  const words = wordCount(stripHtml(html || ""))
+  const count = keyphraseStems(keyword).length ? countKeyphrase(keyword, htmlToSentenceText(html || "")) : 0
+  return { words, count, density: words > 0 ? (count / words) * 100 : 0 }
 }
 
-export function hasWordFrom(text: string, words: Set<string>): boolean {
-  const lower = text.toLowerCase()
-  for (const w of words) {
-    if (new RegExp(`\\b${w}\\b`).test(lower)) return true
-  }
-  return false
+/** Filler words and years found in a title (empty when the title is clean). */
+export function titleFillers(title: string): string[] {
+  const found = tokenize(title).filter((t) => BANNED_TITLE_SET.has(t) || /^(19|20)\d{2}$/.test(t))
+  return [...new Set(found)]
+}
+
+// ── Site-wide keyphrases (anti-cannibalisation) ────────────────────────────────
+
+/**
+ * A search target already claimed elsewhere on the site. Trips and categories
+ * carry a focus keyphrase (compared by stem key); blog posts carry no keyphrase,
+ * so their TITLE is the target and a keyphrase "competes" when all its words
+ * appear in that title.
+ */
+export interface SiteKeyphrase {
+  kind: "trip" | "category" | "post"
+  /** Focus keyphrase (trip), name (category) or title (post). */
+  phrase: string
+  /** Human label shown in the check message (trip/post title). */
+  label: string
+  href?: string
+}
+
+/** Pages already targeting this keyphrase. */
+export function findKeyphraseConflicts(keyphrase: string, site: SiteKeyphrase[]): SiteKeyphrase[] {
+  const key = keyphraseKey(keyphrase)
+  if (!key) return []
+  // A one-word keyphrase ("luxembourg") is in almost every post title — only
+  // multi-word keyphrases can meaningfully compete with a post.
+  const multiWord = keyphraseStems(keyphrase).length >= 2
+  return site.filter((s) =>
+    s.kind === "post"
+      ? multiWord && keyphraseInText(keyphrase, s.phrase)
+      : keyphraseKey(s.phrase) === key,
+  )
+}
+
+function describeConflicts(list: SiteKeyphrase[]): string {
+  const names = list.slice(0, 3).map((s) => `${s.kind === "post" ? "blog post" : s.kind} "${s.label}"`)
+  return names.join(", ") + (list.length > 3 ? ` and ${list.length - 3} more` : "")
 }
 
 // ── Scoring engine (the checks) ────────────────────────────────────────────────
@@ -101,11 +193,16 @@ export interface SeoScoreInput {
   metaDescription: string
   /** Body content — HTML or plain text. */
   bodyHtml: string
-  /** Slug / permalink (path segment, not the full URL). */
+  /** The LIVE URL slug (/trip/{slug}) — never a draft or suggested slug. */
   permalink: string
   /** Featured image URL (used by image-alt + rich-media checks). */
   image: string
   highlights: string[]
+  /**
+   * Keyphrases already targeted by OTHER pages. When undefined (not loaded
+   * yet) the "previously used" check is left out rather than guessed.
+   */
+  siteKeyphrases?: SiteKeyphrase[]
 }
 
 /**
@@ -114,6 +211,7 @@ export interface SeoScoreInput {
  */
 export function computeSeoSections(input: SeoScoreInput): SeoSection[] {
   const kw = (input.focusKeyword || "").toLowerCase().trim()
+  const hasKw = keyphraseStems(kw).length > 0
   const seoTitle = input.seoTitle || ""
   const metaDesc = input.metaDescription || ""
   const rawHtml = input.bodyHtml || ""
@@ -123,17 +221,27 @@ export function computeSeoSections(input: SeoScoreInput): SeoSection[] {
 
   const plainText = stripHtml(rawHtml)
   const words = wordCount(plainText)
-  const kwCount = countOccurrences(plainText, kw)
+  const kwCount = hasKw ? countKeyphrase(kw, htmlToSentenceText(rawHtml)) : 0
   const density = words > 0 ? (kwCount / words) * 100 : 0
+  const firstParagraph = getParagraphs(rawHtml)[0] ?? plainText.slice(0, 300)
 
-  const tl = seoTitle.toLowerCase()
-  const dl = plainText.toLowerCase()
-  const ml = metaDesc.toLowerCase()
-  const pl = permalink.toLowerCase()
+  const subheadings = getSubheadings(rawHtml)
+  const kwSubheadings = hasKw ? subheadings.filter((h) => keyphraseInText(kw, h)).length : 0
+  const subShare = subheadings.length > 0 ? kwSubheadings / subheadings.length : 0
+  const subheadingsOk =
+    hasKw &&
+    subheadings.length > 0 &&
+    (subheadings.length === 1
+      ? kwSubheadings === 1
+      : subShare >= SUBHEADING_MIN_SHARE && subShare <= SUBHEADING_MAX_SHARE)
+
+  const fillers = titleFillers(seoTitle)
+  const competingAnchors = hasKw ? getAnchorTexts(rawHtml).filter((t) => keyphraseInText(kw, t)) : []
+  const boldKw = hasKw ? getBoldTexts(rawHtml).filter((t) => keyphraseInText(kw, t)) : []
 
   const basic: SeoCheck[] = [
-    { id: "kw-in-title", pass: !!kw && tl.includes(kw), message: "Add Focus Keyword to the SEO title." },
-    { id: "kw-in-meta", pass: !!kw && ml.includes(kw), message: "Add Focus Keyword to your SEO Meta Description." },
+    { id: "kw-in-title", pass: hasKw && keyphraseInText(kw, seoTitle), message: "Add Focus Keyword to the SEO title." },
+    { id: "kw-in-meta", pass: hasKw && keyphraseInText(kw, metaDesc), message: "Add Focus Keyword to your SEO Meta Description." },
     {
       id: "meta-length",
       pass: metaDesc.length >= META_MIN_LEN && metaDesc.length <= META_MAX_LEN,
@@ -144,16 +252,38 @@ export function computeSeoSections(input: SeoScoreInput): SeoSection[] {
             ? `Meta description is only ${metaDesc.length} characters. Add more (aim for ${META_MIN_LEN}–${META_MAX_LEN}).`
             : `Meta description is ${metaDesc.length} characters. Trim it to ${META_MAX_LEN} or fewer.`,
     },
-    { id: "kw-in-url", pass: !!kw && pl.includes(kw.replace(/\s+/g, "-")), message: "Use Focus Keyword in the URL." },
-    { id: "kw-in-intro", pass: !!kw && dl.slice(0, 100).includes(kw), message: "Use Focus Keyword at the beginning of your content." },
-    { id: "kw-in-content", pass: !!kw && dl.includes(kw), message: "Use Focus Keyword in the content." },
-    { id: "content-length", pass: words >= 600, message: `Content is ${words} words long. Consider using at least 600 words.` },
+    {
+      id: "kw-in-url",
+      pass: hasKw && keyphraseInSlug(kw, permalink),
+      message: "The live URL doesn't contain the Focus Keyword. Don't change the URL of a published trip — pick a keyword that fits it.",
+    },
+    { id: "kw-in-intro", pass: hasKw && keyphraseInText(kw, firstParagraph), message: "Use Focus Keyword in the first paragraph." },
+    { id: "kw-in-content", pass: kwCount > 0, message: "Use Focus Keyword in the content." },
+    {
+      id: "content-length",
+      pass: words >= CONTENT_MIN_WORDS,
+      message: `Content is ${words} words long. Aim for at least ${CONTENT_MIN_WORDS} words of real trip detail — don't pad.`,
+    },
   ]
 
   const additional: SeoCheck[] = [
-    { id: "kw-in-headings", pass: !!kw && highlights.some((h) => h.toLowerCase().includes(kw)), message: "Use Focus Keyword in subheadings like H2, H3, H4, etc." },
+    {
+      id: "kw-in-headings",
+      pass: subheadingsOk,
+      message:
+        subheadings.length === 0
+          ? "Add H2/H3 subheadings and use the Focus Keyword in some of them."
+          : `Focus Keyword is in ${kwSubheadings} of ${subheadings.length} subheadings. Aim for ${Math.round(SUBHEADING_MIN_SHARE * 100)}–${Math.round(SUBHEADING_MAX_SHARE * 100)}%.`,
+    },
     { id: "image-alt", pass: !!image, message: "Add an image with your Focus Keyword as alt text." },
-    { id: "keyword-density", pass: !!kw && density >= 0.5 && density <= 2.5, message: `Keyword Density is ${density.toFixed(1)}%. Aim for around 1% Keyword Density.` },
+    {
+      id: "keyword-density",
+      pass: hasKw && density >= DENSITY_MIN && density <= DENSITY_MAX,
+      message:
+        density > DENSITY_MAX
+          ? `Keyword Density is ${density.toFixed(1)}% (${kwCount}×). That's keyword stuffing — use it less (${DENSITY_MIN}–${DENSITY_MAX}%).`
+          : `Keyword Density is ${density.toFixed(1)}% (${kwCount}×). Aim for ${DENSITY_MIN}–${DENSITY_MAX}%.`,
+    },
     {
       id: "url-length", pass: permalink.length > 0 && permalink.length <= 75,
       message: permalink.length <= 75
@@ -163,23 +293,60 @@ export function computeSeoSections(input: SeoScoreInput): SeoSection[] {
     { id: "external-links", pass: /https?:\/\/[^"'\s<>]/.test(rawHtml), message: "Link out to external resources." },
     { id: "dofollow-links", pass: /href="https?:\/\/[^"]+"/i.test(rawHtml), message: "Add DoFollow links pointing to external resources." },
     { id: "internal-links", pass: /href="\/(trip|blog|explore|departures|help)\//i.test(rawHtml), message: "Add internal links in your content." },
-    { id: "kw-set", pass: !!kw, message: "Set a Focus Keyword for this content." },
+    { id: "kw-set", pass: hasKw, message: "Set a Focus Keyword for this content." },
   ]
 
+  if (input.siteKeyphrases) {
+    const conflicts = hasKw ? findKeyphraseConflicts(kw, input.siteKeyphrases) : []
+    additional.push({
+      id: "kw-previously-used",
+      pass: hasKw && conflicts.length === 0,
+      message: conflicts.length
+        ? `This Focus Keyword is already targeted by ${describeConflicts(conflicts)}. Pick a different keyword so the pages don't compete.`
+        : "You haven't used this Focus Keyword before.",
+    })
+  }
+
+  additional.push(
+    {
+      id: "competing-links",
+      pass: competingAnchors.length === 0,
+      message: competingAnchors.length
+        ? `A link uses the Focus Keyword as its text ("${competingAnchors[0]}"). That tells Google another page is about this keyword — reword the link.`
+        : "No links use the Focus Keyword as their text.",
+    },
+    {
+      id: "single-h1",
+      pass: !/<h1[\s>]/i.test(rawHtml),
+      message: "The body contains an H1. The page already shows the trip name as its H1 — use H2/H3 in the body.",
+    },
+  )
+
   const titleReadability: SeoCheck[] = [
-    { id: "kw-at-title-start", pass: !!kw && (tl.startsWith(kw) || tl.indexOf(kw) < Math.ceil(tl.length / 2)), message: "Use the Focus Keyword near the beginning of SEO title." },
-    { id: "title-sentiment", pass: hasWordFrom(seoTitle, SENTIMENT_WORDS), message: "Your title doesn't contain a positive or a negative sentiment word." },
-    { id: "title-power-word", pass: hasWordFrom(seoTitle, POWER_WORDS), message: "Your title doesn't contain a power word. Add at least one." },
-    { id: "title-number", pass: /\d/.test(seoTitle), message: "Your SEO title doesn't contain a number." },
+    { id: "kw-at-title-start", pass: hasKw && keyphraseNearStart(kw, seoTitle), message: "Use the Focus Keyword near the beginning of SEO title." },
+    {
+      id: "title-no-filler",
+      pass: fillers.length === 0,
+      message: fillers.length
+        ? `Remove filler/dated words from the title: ${fillers.join(", ")}. Use real trip details (duration, stops, language) instead.`
+        : "The title has no filler words.",
+    },
   ]
 
   const contentReadability: SeoCheck[] = [
-    { id: "toc", pass: highlights.length >= 3, message: "You don't seem to be using a Table of Contents plugin." },
+    { id: "toc", pass: highlights.length >= 3, message: "Add at least 3 highlights so the page has scannable structure." },
     {
       id: "short-paragraphs", pass: !getParagraphs(rawHtml).some((p) => wordCount(p) > 100),
       message: "At least one paragraph is long. Consider using short paragraphs.",
     },
     { id: "rich-media", pass: !!image, message: "You are not using rich media like images or videos." },
+    {
+      id: "kw-not-bolded",
+      pass: boldKw.length === 0,
+      message: boldKw.length
+        ? `The Focus Keyword is bolded ${boldKw.length}× ("${boldKw[0]}"). Bolded repeated keywords read as keyword stuffing — remove the bold.`
+        : "The Focus Keyword isn't bolded.",
+    },
   ]
 
   return [
@@ -197,19 +364,29 @@ export interface SeoFields {
   seoMetaDescription: string
   seoBody: string
   seoHighlights: string[]
+  /** Mirrors the trip's LIVE slug; the optimizer never changes the URL. */
   seoSlug: string
 }
 
-/** Build a scoring input from a SeoFields set + the trip's image. */
-export function scoreInputFromFields(fields: SeoFields, image: string): SeoScoreInput {
+/** Page context the score needs beyond the editable fields. */
+export interface SeoScoreContext {
+  /** The trip's live slug. Scored instead of the (legacy) seoSlug field. */
+  liveSlug?: string
+  /** Keyphrases claimed by other trips, categories and blog posts. */
+  siteKeyphrases?: SiteKeyphrase[]
+}
+
+/** Build a scoring input from a SeoFields set + the trip's image and context. */
+export function scoreInputFromFields(fields: SeoFields, image: string, ctx: SeoScoreContext = {}): SeoScoreInput {
   return {
     focusKeyword: fields.seoKeyword || "",
     seoTitle: fields.seoTitle || "",
     metaDescription: fields.seoMetaDescription || "",
     bodyHtml: fields.seoBody || "",
-    permalink: fields.seoSlug || "",
+    permalink: ctx.liveSlug || fields.seoSlug || "",
     image: image || "",
     highlights: fields.seoHighlights || [],
+    siteKeyphrases: ctx.siteKeyphrases,
   }
 }
 
@@ -243,6 +420,11 @@ function seoStr(v: unknown): string {
   return typeof v === "string" ? v : v == null ? "" : String(v)
 }
 
+/** The trip's live public slug (/trip/{slug}). `permalink` is a booking URL, never a slug. */
+export function liveSlugOfTrip(trip: Record<string, unknown>): string {
+  return seoStr(trip.slug) || seoStr(trip.id)
+}
+
 export function liveSeoFieldsFromTrip(trip: Record<string, unknown>): SeoFields {
   const baseHighlights = Array.isArray(trip.highlights) ? trip.highlights.map((h) => seoStr(h)) : []
   const seoHighlights =
@@ -257,89 +439,62 @@ export function liveSeoFieldsFromTrip(trip: Record<string, unknown>): SeoFields 
     seoMetaDescription: seoStr(trip.seoMetaDescription) || stripHtml(seoStr(trip.description)).slice(0, 160),
     seoBody: seoStr(trip.seoBody) || seoStr(trip.description),
     seoHighlights,
-    seoSlug: seoStr(trip.seoSlug) || seoStr(trip.permalink) || seoStr(trip.id),
+    seoSlug: liveSlugOfTrip(trip),
   }
 }
 
 /** Deterministic live SEO score (0–100) for a trip's current effective fields. */
-export function liveScoreForTrip(trip: Record<string, unknown>): number {
+export function liveScoreForTrip(trip: Record<string, unknown>, siteKeyphrases?: SiteKeyphrase[]): number {
   const image = seoStr(trip.image)
-  return scoreSeo(scoreInputFromFields(liveSeoFieldsFromTrip(trip), image)).score
-}
-
-// ── Slug helpers ───────────────────────────────────────────────────────────────
-
-export function slugify(input: string): string {
-  return String(input || "")
-    .toLowerCase()
-    .normalize("NFKD")
-    .replace(/[\u0300-\u036f]/g, "")
-    .replace(/[^a-z0-9\s-]/g, "")
-    .trim()
-    .replace(/\s+/g, "-")
-    .replace(/-+/g, "-")
-    .replace(/^-|-$/g, "")
-}
-
-/** Build a slug that contains the keyword and stays within the 75-char limit. */
-export function slugifyWithKeyword(keyword: string, fallback = ""): string {
-  const kwSlug = slugify(keyword)
-  const fbSlug = slugify(fallback)
-  let slug = kwSlug || fbSlug
-  if (kwSlug && fbSlug && !fbSlug.startsWith(kwSlug)) {
-    slug = `${kwSlug}-${fbSlug}`
-  } else if (fbSlug.startsWith(kwSlug)) {
-    slug = fbSlug
-  }
-  if (slug.length > 75) slug = slug.slice(0, 75).replace(/-+[^-]*$/, "") || slug.slice(0, 75)
-  return slug.replace(/^-|-$/g, "")
+  const ctx: SeoScoreContext = { liveSlug: liveSlugOfTrip(trip), siteKeyphrases }
+  return scoreSeo(scoreInputFromFields(liveSeoFieldsFromTrip(trip), image, ctx)).score
 }
 
 // ── Deterministic field fixers ─────────────────────────────────────────────────
 //
-// These run AFTER the AI proposes fields, to GUARANTEE the relevant checks
-// pass (the AI handles tone/length; these guarantee the mechanical checks).
-// They never fabricate filler beyond the minimum needed to pass a check.
+// These run AFTER the AI proposes fields. They only REMOVE problems (filler
+// words, an H1, bolded keywords) or make the smallest structural fix — they
+// never add filler sentences or repeat the keyword to chase a check. A check
+// that still fails is shown to the admin rather than papered over.
 
 function capitalize(s: string): string {
   return s ? s.charAt(0).toUpperCase() + s.slice(1) : s
 }
 
-/** Ensure the title passes kw-in-title, kw-at-title-start, sentiment, power, number. */
-export function ensureTitleChecks(rawTitle: string, keyword: string): string {
-  let title = (rawTitle || "").trim().replace(/\s+/g, " ")
-  const kw = keyword.trim()
-  const kwLower = kw.toLowerCase()
-
-  if (!title) title = capitalize(kw)
-
-  // Keyword present + near the start.
-  const tl = title.toLowerCase()
-  const startOk = tl.startsWith(kwLower) || (tl.includes(kwLower) && tl.indexOf(kwLower) < Math.ceil(tl.length / 2))
-  if (kw && !startOk) {
-    title = tl.includes(kwLower) ? `${capitalize(kw)} — ${title}` : `${capitalize(kw)}: ${title}`
-  }
-
-  // Power word.
-  if (!hasWordFrom(title, POWER_WORDS)) {
-    title = `Ultimate ${title}`
-  }
-  // Sentiment word.
-  if (!hasWordFrom(title, SENTIMENT_WORDS)) {
-    title = `${title} — Unforgettable`
-  }
-  // Number.
-  if (!/\d/.test(title)) {
-    title = `${title} (2026)`
-  }
-  return title.replace(/\s+/g, " ").trim()
+function escapeRegExp(s: string): string {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
 }
 
 /**
- * Ensure the meta description passes both meta checks: it contains the focus
- * keyword (kw-in-meta) AND lands in the 120–160 char window (meta-length).
- * Pads a too-short meta with a natural CTA and trims a too-long one at a word
- * boundary — never stuffs the keyword more than once.
+ * Clean an SEO title: drop filler words and years, then make sure the keyword
+ * is present (prefixing it only when it is missing entirely). Never adds any
+ * other words.
+ */
+export function ensureTitleChecks(rawTitle: string, keyword: string): string {
+  let title = (rawTitle || "").trim().replace(/\s+/g, " ")
+  for (const w of BANNED_TITLE_WORDS) {
+    title = title.replace(new RegExp(`\\b${escapeRegExp(w)}\\b`, "gi"), " ")
+  }
+  title = title
+    .replace(/\(\s*(?:19|20)\d{2}\s*\)/g, " ")
+    .replace(/\b(?:19|20)\d{2}\b/g, " ")
+    .replace(/\(\s*\)/g, " ")
+    .replace(/\s+([,:;!?])/g, "$1")
+    .replace(/\s*([—–-])\s*(?=[—–-]|$)/g, " ")
+    .replace(/^[\s,:;—–-]+|[\s,:;—–-]+$/g, "")
+    .replace(/\s+/g, " ")
+    .trim()
+
+  const kw = keyword.trim()
+  if (!title) return capitalize(kw)
+  if (kw && !keyphraseInText(kw, title)) title = `${capitalize(kw)}: ${title}`
+  return title.charAt(0).toUpperCase() + title.slice(1)
+}
+
+/**
+ * Ensure the meta description contains the focus keyword (any word form) and
+ * lands in the 120–160 char window. Pads a too-short meta with a plain CTA and
+ * trims a too-long one at a word boundary — never adds the keyword twice.
  */
 export function ensureMeta(rawMeta: string, keyword: string, opts: { city?: string } = {}): string {
   const kw = keyword.trim()
@@ -356,19 +511,16 @@ export function ensureMeta(rawMeta: string, keyword: string, opts: { city?: stri
   if (!m) {
     m = kw
       ? `Discover ${kw} with sightseeing.lu.`
-      : `Discover the best of ${city} with sightseeing.lu.`
+      : `Discover ${city} with sightseeing.lu.`
   }
 
-  // Keyword present, near the start.
-  if (kw && !m.toLowerCase().includes(kw.toLowerCase())) {
+  if (kw && !keyphraseInText(kw, m)) {
     m = `${capitalize(kw)}: ${m}`
   }
 
-  // Pad up to the minimum length with on-topic call-to-action tails.
   const tails = [
-    `Book your unforgettable ${city} experience online today.`,
-    `Easy booking, instant confirmation and friendly local guides.`,
-    `Reserve your spot and explore more with sightseeing.lu.`,
+    `Book online with instant confirmation.`,
+    `See times, prices and what's included.`,
   ]
   let ti = 0
   while (m.length < META_MIN_LEN && ti < tails.length) {
@@ -387,21 +539,32 @@ export function ensureMeta(rawMeta: string, keyword: string, opts: { city?: stri
   return m
 }
 
-/** Ensure ≥3 highlights and that at least one contains the keyword. */
-export function ensureHighlights(rawHighlights: string[], keyword: string): string[] {
-  const kw = keyword.trim()
-  const out = (rawHighlights || []).map((h) => String(h).trim()).filter(Boolean)
-  if (kw && !out.some((h) => h.toLowerCase().includes(kw.toLowerCase()))) {
-    out.unshift(`Experience the ${capitalize(kw)} with expert local guides`)
+/** Trim, de-duplicate and drop empty highlights. Never invents highlights. */
+export function ensureHighlights(rawHighlights: string[], _keyword?: string): string[] {
+  const seen = new Set<string>()
+  const out: string[] = []
+  for (const raw of rawHighlights || []) {
+    const h = String(raw).replace(/\s+/g, " ").trim()
+    const k = h.toLowerCase()
+    if (h && !seen.has(k)) {
+      seen.add(k)
+      out.push(h)
+    }
   }
-  const fillers = [
-    "Hassle-free booking with instant confirmation",
-    "Small groups and friendly, knowledgeable guides",
-    "Perfect for first-time visitors and returning travellers",
-  ]
-  let fi = 0
-  while (out.length < 3 && fi < fillers.length) out.push(fillers[fi++])
   return out
+}
+
+/** Remove <strong>/<b> wrappers whose text contains the keyphrase. */
+export function unboldKeyphrase(html: string, keyword: string): string {
+  if (!keyphraseStems(keyword).length) return html
+  return html.replace(/<(strong|b)\b[^>]*>([\s\S]*?)<\/\1>/gi, (whole, _tag, inner) =>
+    keyphraseInText(keyword, stripHtml(inner)) ? inner : whole,
+  )
+}
+
+/** Demote any <h1> in a body to <h2> — the page template owns the only H1. */
+export function demoteH1(html: string): string {
+  return html.replace(/<h1(\s[^>]*)?>/gi, "<h2$1>").replace(/<\/h1>/gi, "</h2>")
 }
 
 export interface EnsureBodyOptions {
@@ -412,14 +575,12 @@ export interface EnsureBodyOptions {
 }
 
 /**
- * Ensure the body passes: kw-in-intro, kw-in-content, content-length (≥600),
- * keyword-density (≥0.5%), external-links, dofollow-links, internal-links,
- * short-paragraphs. Appends a real "Good to know" block with links when missing
- * and tops up keyword usage / length only as much as needed.
+ * Structural clean-up of an AI body: plain text → paragraphs, H1 → H2, no
+ * bolded keyphrase, and one short "Good to know" link block when the body has
+ * no internal/external link. Never pads length or repeats the keyword.
  */
 export function ensureBody(rawBody: string, keyword: string, opts: EnsureBodyOptions = {}): string {
   const kw = keyword.trim()
-  const kwLower = kw.toLowerCase()
   const city = opts.city || "Luxembourg"
   const internalHref = opts.internalHref || "/explore/"
   const externalHref = opts.externalHref || "https://www.visitluxembourg.com"
@@ -434,77 +595,12 @@ export function ensureBody(rawBody: string, keyword: string, opts: EnsureBodyOpt
       .join("\n")
   }
 
-  // kw in the first 100 chars of plain text.
-  if (kw && !stripHtml(html).slice(0, 100).toLowerCase().includes(kwLower)) {
-    html = `<p>Looking for the perfect ${kw}? You're in the right place.</p>\n${html}`
-  }
+  html = unboldKeyphrase(demoteH1(html), kw)
 
-  // External + dofollow + internal links (single "Good to know" block).
   const hasExternal = /href="https?:\/\/[^"]+"/i.test(html)
   const hasInternal = /href="\/(trip|blog|explore|departures|help)\//i.test(html)
   if (!hasExternal || !hasInternal) {
-    html += `\n<h3>Good to know before you book</h3>\n<p>Planning your ${kw || `${city} experience`} is easy. For wider travel inspiration, see the <a href="${externalHref}">${externalLabel}</a>, and browse more of our <a href="${internalHref}">${city} tours and activities</a> to build the perfect day out.</p>`
-  }
-
-  // 1) Content length ≥ 600 words FIRST, topped up with on-topic, KEYWORD-FREE
-  //    sentences (so the final density top-up can land squarely in 0.5–2.5%).
-  //    Each sentence is used AT MOST ONCE — never cycle the same lines, or the
-  //    padding reads as duplicated blocks at the end of the body.
-  const fillers = [
-    `From the moment you arrive, the day blends memorable sights, local stories and practical comfort so every traveller leaves with something special to remember about ${city}.`,
-    `Knowledgeable local guides share the history and hidden corners that most visitors miss, turning a simple outing into a richer, more personal discovery of ${city}.`,
-    `Whether you are visiting for the first time or returning to see more, the relaxed pace leaves room to take photos, ask questions and soak in the atmosphere of ${city}.`,
-    `Comfortable arrangements, clear timing and friendly hosts mean you can focus on enjoying yourself rather than worrying about the logistics of your day in ${city}.`,
-    `Every detail is thought through in advance, from the meeting point to the finishing touches, so your time in ${city} feels smooth and unhurried from start to finish.`,
-    `Families, couples and solo explorers all find something to enjoy, with a welcoming atmosphere that makes it easy to settle in and take ${city} at your own pace.`,
-    `Along the way you will hear the kind of local insight that rarely appears in guidebooks, giving you a genuine sense of what makes ${city} special.`,
-    `There is plenty of time to pause for a coffee, browse a market stall or simply watch the world go by in the heart of ${city}.`,
-    `The route balances well-known landmarks with quieter corners, so you experience both the highlights and the everyday charm of ${city}.`,
-    `Each season brings its own character, and every visit reveals a slightly different side of ${city}, from bright summer afternoons to crisp, golden autumn light.`,
-    `Good planning means fewer queues and more moments that matter, letting you spend your energy on the experiences that make a trip to ${city} worthwhile.`,
-    `Our team is on hand before, during and after your visit, ready to answer questions and keep everything about your time in ${city} running smoothly.`,
-    `You will come away with photographs, stories and a clearer picture of the culture, food and traditions that shape daily life in ${city}.`,
-    `The pace is gentle enough for all ages yet full enough to feel like a proper adventure, striking a happy balance for your day in ${city}.`,
-    `Small thoughtful touches, from clear directions to helpful recommendations, add up to an experience that feels personal rather than rushed or crowded in ${city}.`,
-    `By the end you will understand why so many visitors describe ${city} as one of the most rewarding and surprising places to explore in the region.`,
-    `It is an easy way to see more in less time, weaving together sights, flavours and stories that give real depth to your visit to ${city}.`,
-    `Whatever the weather, there are memorable moments to be found, and a flexible approach helps you make the most of every hour you spend in ${city}.`,
-    `Expect warm hospitality, honest local tips and a genuine welcome that reflects the friendly, laid-back spirit you notice throughout ${city}.`,
-    `From lively squares to peaceful riverside paths, the changing scenes keep things interesting and show off the variety that defines ${city}.`,
-    `Booking ahead secures your place and gives you one less thing to think about, so you can look forward to your day in ${city} with confidence.`,
-    `The experience suits careful planners and spontaneous travellers alike, offering structure where you want it and freedom where you need it across ${city}.`,
-    `Little discoveries along the way — a hidden courtyard, a favourite viewpoint, a local speciality — are often the details people remember most about ${city}.`,
-    `It all adds up to a relaxed, well-rounded outing that leaves you feeling you have truly seen and enjoyed the best of ${city}.`,
-  ]
-  let lenGuard = 0
-  while (wordCount(stripHtml(html)) < 600 && lenGuard < fillers.length) {
-    html += `\n<p>${fillers[lenGuard]}</p>`
-    lenGuard++
-  }
-
-  // 2) Keyword density floor (aim ~1%, stay under the 2.5% ceiling). Done last,
-  //    after length, since the keyword-free fillers above dilute density. Pull
-  //    from a varied pool so repeated top-ups never duplicate the same sentence.
-  if (kw) {
-    const densityFillers = [
-      `Our ${kw} is designed to make the most of your time in ${city}.`,
-      `Choosing this ${kw} means expert guidance and a smooth, well-paced day in ${city}.`,
-      `This ${kw} brings together the sights, stories and comfort that make ${city} memorable.`,
-      `Booking the ${kw} is the easy way to see the best of ${city} without the stress.`,
-      `Every ${kw} we offer is built around genuine local knowledge of ${city}.`,
-      `A well-planned ${kw} turns a busy schedule into a relaxed exploration of ${city}.`,
-      `Travellers rate this ${kw} for its friendly guides and thoughtful pacing around ${city}.`,
-      `From start to finish, the ${kw} is about helping you enjoy ${city} at its best.`,
-    ]
-    let guard = 0
-    while (guard < densityFillers.length) {
-      const plain = stripHtml(html)
-      const words = wordCount(plain)
-      const density = words > 0 ? (countOccurrences(plain, kw) / words) * 100 : 0
-      if (density >= 0.8) break
-      html += `\n<p>${densityFillers[guard]}</p>`
-      guard++
-    }
+    html += `\n<h3>Good to know before you book</h3>\n<p>For wider travel inspiration, see the <a href="${externalHref}">${externalLabel}</a>, and browse more <a href="${internalHref}">tours and activities in ${city}</a>.</p>`
   }
 
   return html.trim()

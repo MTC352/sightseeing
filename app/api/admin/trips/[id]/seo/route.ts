@@ -8,8 +8,10 @@ import {
   summarizeScore,
   scoreInputFromFields,
   computeSourceHashes,
+  liveSlugOfTrip,
   type SeoFields,
 } from "@/lib/seo/score"
+import { loadSiteKeyphrases } from "@/lib/seo/site-keyphrases"
 
 export const dynamic = "force-dynamic"
 
@@ -71,11 +73,16 @@ export async function POST(req: Request, { params }: { params: Promise<{ id: str
           ? incoming.seoHighlights.map((h) => str(h).trim()).filter(Boolean)
           : [],
       ),
-      seoSlug: pick("seoSlug", str(incoming.seoSlug).trim()),
+      // Mirrors the live URL — the optimizer never changes a trip's slug
+      // (that happens in the trip editor, which keeps the old URL as a redirect).
+      seoSlug: liveSlugOfTrip(trip),
     }
 
     const image = str(trip.image)
-    const summary = summarizeScore(computeSeoSections(scoreInputFromFields(fields, image)))
+    const siteKeyphrases = await loadSiteKeyphrases({ excludeTripId: str(trip.id) })
+    const summary = summarizeScore(
+      computeSeoSections(scoreInputFromFields(fields, image, { liveSlug: liveSlugOfTrip(trip), siteKeyphrases })),
+    )
     const sourceHashes = computeSourceHashes(trip)
 
     const updated = await dbUpdateTrip(id, {
@@ -100,7 +107,7 @@ export async function POST(req: Request, { params }: { params: Promise<{ id: str
       context: { score: summary.score, keyword: fields.seoKeyword },
     })
 
-    revalidatePath(`/trip/${str(trip.permalink) || id}`)
+    revalidatePath(`/trip/${liveSlugOfTrip(trip)}`)
     revalidatePath(`/admin/trips/${id}`)
     revalidatePath(`/admin/trips`)
 

@@ -3,6 +3,9 @@ import { resolveAi } from "@/lib/ai/provider"
 import { requirePermission } from "@/lib/auth-server"
 import { dbGetTrip, dbGetSeoPrompts } from "@/lib/db/queries"
 import { logError, logCaughtError, requestMeta } from "@/lib/error-log"
+import { TRIP_SEO_GUARDRAILS } from "@/lib/ai/seo-prompts"
+import { loadSiteKeyphrases } from "@/lib/seo/site-keyphrases"
+import { keyphraseKey } from "@/lib/seo/keyphrase"
 import {
   computeSeoSections,
   summarizeScore,
@@ -11,12 +14,15 @@ import {
   ensureMeta,
   ensureHighlights,
   ensureBody,
-  slugifyWithKeyword,
+  findKeyphraseConflicts,
+  liveSlugOfTrip,
   stripHtml,
   type SeoFields,
+  type SiteKeyphrase,
 } from "@/lib/seo/score"
 
-export const maxDuration = 45
+// Up to two AI calls (one retry when the keyphrase is already taken).
+export const maxDuration = 90
 export const dynamic = "force-dynamic"
 
 function isUnauthorized(err: unknown): boolean {
@@ -52,6 +58,28 @@ function buildSource(trip: Record<string, unknown>): string {
   ].filter(Boolean).join("\n")
 }
 
+/** Prompt block listing the search targets this trip must not reuse. */
+function buildTakenBlock(site: SiteKeyphrase[], batch: string[]): string {
+  const lines = [
+    ...site.filter((s) => s.kind === "trip").map((s) => `- "${s.phrase}" (trip: ${s.label})`),
+    ...site.filter((s) => s.kind === "category").map((s) => `- "${s.phrase}" (category)`),
+    ...site.filter((s) => s.kind === "post").map((s) => `- "${s.phrase}" (blog post title — don't target its topic)`),
+    ...batch.map((k) => `- "${k}" (chosen for another trip in this batch)`),
+  ].slice(0, 120)
+  return lines.length
+    ? `KEYPHRASES ALREADY TARGETED BY OTHER PAGES — do NOT choose any of these (or a reordering / plural of them):\n${lines.join("\n")}`
+    : ""
+}
+
+/** Pages (or batch siblings) already targeting `keyword`. */
+function keywordConflicts(keyword: string, site: SiteKeyphrase[], batch: string[]): string[] {
+  const key = keyphraseKey(keyword)
+  return [
+    ...findKeyphraseConflicts(keyword, site).map((s) => `${s.kind} "${s.label}"`),
+    ...batch.filter((k) => key && keyphraseKey(k) === key).map((k) => `"${k}" in this batch`),
+  ]
+}
+
 function extractJson(text: string): Record<string, unknown> | null {
   let t = text.trim()
   if (t.startsWith("```")) t = t.replace(/^```(?:json)?\s*/i, "").replace(/```\s*$/, "").trim()
@@ -68,10 +96,16 @@ function extractJson(text: string): Record<string, unknown> | null {
 export async function POST(request: Request) {
   try {
     await requirePermission("trips")
-    const { tripId } = await request.json()
+    const body = await request.json()
+    const tripId = body?.tripId
     if (!tripId || typeof tripId !== "string") {
       return Response.json({ error: "tripId is required." }, { status: 400 })
     }
+    // Bulk "Quick SEO": keyphrases already chosen for other trips in the same
+    // batch (not saved yet, so the DB can't know them) — forbid duplicates.
+    const batchKeywords: string[] = Array.isArray(body?.batchKeywords)
+      ? body.batchKeywords.map((k: unknown) => String(k ?? "").trim().slice(0, 80)).filter(Boolean).slice(0, 50)
+      : []
 
     const trip = (await dbGetTrip(tripId)) as Record<string, unknown> | null
     if (!trip) {
@@ -87,18 +121,44 @@ export async function POST(request: Request) {
     }
 
     // Admin-editable creative prompt (Admin → AI Systems → SEO Optimizer),
-    // falls back to the default when no override is stored.
-    const { optimize: systemPrompt } = await dbGetSeoPrompts()
+    // falls back to the default when no override is stored. The guardrails are
+    // always appended so an old stored prompt can't reintroduce stuffing.
+    const { optimize } = await dbGetSeoPrompts()
+    const systemPrompt = `${optimize}\n\n${TRIP_SEO_GUARDRAILS}`
 
-    const result = await generateText({
-      model: ai.model,
-      system: systemPrompt,
-      prompt: `Optimise this trip page for SEO. Return ONLY the JSON object.\n\n${buildSource(trip)}`,
-      temperature: 0.5,
-      maxOutputTokens: 3000,
-    })
+    const liveSlug = liveSlugOfTrip(trip)
+    const siteKeyphrases = await loadSiteKeyphrases({ excludeTripId: String(trip.id) })
+    const takenBlock = buildTakenBlock(siteKeyphrases ?? [], batchKeywords)
+    const basePrompt = [
+      "Optimise this trip page for SEO. Return ONLY the JSON object.",
+      `Live URL slug (never changes): /trip/${liveSlug}`,
+      takenBlock,
+      buildSource(trip),
+    ].filter(Boolean).join("\n\n")
 
-    const parsed = extractJson(result.text)
+    const ask = async (extra: string) => {
+      const result = await generateText({
+        model: ai.model!,
+        system: systemPrompt,
+        prompt: extra ? `${basePrompt}\n\n${extra}` : basePrompt,
+        temperature: 0.5,
+        maxOutputTokens: 3000,
+      })
+      return extractJson(result.text)
+    }
+
+    let parsed = await ask("")
+    // One retry when the AI picked a keyphrase another page already targets.
+    let conflicts = parsed ? keywordConflicts(String(parsed.keyword || ""), siteKeyphrases ?? [], batchKeywords) : []
+    if (parsed && conflicts.length) {
+      const retry = await ask(
+        `Your previous focus keyphrase "${String(parsed.keyword)}" is already targeted by ${conflicts.join(", ")}. Choose a DIFFERENT, more specific keyphrase for this trip and rewrite all fields around it.`,
+      )
+      if (retry) {
+        parsed = retry
+        conflicts = keywordConflicts(String(retry.keyword || ""), siteKeyphrases ?? [], batchKeywords)
+      }
+    }
     if (!parsed) {
       void logError({
         source: "ai:seo",
@@ -110,10 +170,9 @@ export async function POST(request: Request) {
       return Response.json({ error: "The AI returned an unexpected response. Please try again." }, { status: 502 })
     }
 
-    // ── Deterministic post-fix: guarantee the mechanical checks pass ──────────
+    // ── Deterministic clean-up: remove filler, H1s and bolded keywords ───────
     const keyword = String(parsed.keyword || "").trim() || String(trip.category || "Luxembourg tour")
     const image = String(trip.image || "")
-    const slugFallback = String(trip.permalink || trip.id || "")
 
     const fields: SeoFields = {
       seoKeyword: keyword,
@@ -126,16 +185,19 @@ export async function POST(request: Request) {
       }),
       seoHighlights: ensureHighlights(
         Array.isArray(parsed.highlights) ? parsed.highlights.map((h) => String(h)) : [],
-        keyword,
       ),
-      seoSlug: slugifyWithKeyword(String(parsed.slug || keyword), slugFallback),
+      // The URL of a published trip is never changed by the optimizer.
+      seoSlug: liveSlug,
     }
 
-    const sections = computeSeoSections(scoreInputFromFields(fields, image))
+    const scoreContext = { liveSlug, siteKeyphrases }
+    const sections = computeSeoSections(scoreInputFromFields(fields, image, scoreContext))
     const summary = summarizeScore(sections)
 
     return Response.json({
       fields,
+      scoreContext,
+      keywordConflicts: conflicts,
       score: summary.score,
       passingCount: summary.passingCount,
       totalCount: summary.totalCount,
