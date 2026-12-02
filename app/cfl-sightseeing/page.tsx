@@ -1,4 +1,5 @@
 import type { Metadata } from "next"
+import { localizedAlternates } from "@/lib/i18n/metadata"
 import { Navbar } from "@/components/site-navbar"
 import { SiteFooter } from "@/components/site-footer"
 import { CflLogoImage, CflHeroImage } from "./cfl-images"
@@ -6,11 +7,10 @@ import { EditableBox, EditableColumns } from "@/components/editable-layout"
 
 const BASE = process.env.NEXT_PUBLIC_SITE_URL ?? "https://sightseeing.lu"
 
-export const metadata: Metadata = {
+const metadata: Metadata = {
   title: "CFL Sightseeing — Self-guided Walking Tours",
   description:
     "Your smartphone becomes your travel assistant! Discover different walking routes in Luxembourg with the help of our sightseeing.lu application. Explore Luxembourg City and Diekirch with CFL's free audio-guided walking tours.",
-  alternates: { canonical: `${BASE}/cfl-sightseeing` },
   openGraph: {
     title: "CFL Sightseeing — Self-guided Walking Tours",
     description:
@@ -18,6 +18,10 @@ export const metadata: Metadata = {
     url: `${BASE}/cfl-sightseeing`,
     images: ["/cfl-sightseeing/hero.jpg"],
   },
+}
+
+export async function generateMetadata(): Promise<Metadata> {
+  return { ...metadata, alternates: await localizedAlternates("/cfl-sightseeing") }
 }
 
 export default function CflSightseeingPage() {

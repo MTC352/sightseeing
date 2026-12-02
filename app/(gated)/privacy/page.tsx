@@ -1,4 +1,5 @@
 import type { Metadata } from "next"
+import { localizedAlternates } from "@/lib/i18n/metadata"
 import { Link } from "@/components/i18n/link"
 import { Navbar } from "@/components/site-navbar"
 import { SiteFooter } from "@/components/site-footer"
@@ -8,9 +9,13 @@ import { dbGetLegalLinks, LEGAL_LINKS_DEFAULTS } from "@/lib/db/queries"
 import { EditableBox } from "@/components/editable-layout"
 import { layoutSlug } from "@/lib/page-layout"
 
-export const metadata: Metadata = {
+const metadata: Metadata = {
   title: "Privacy Policy",
   description: "Privacy Policy for sightseeing.lu — how we collect, use, and protect your personal data under GDPR.",
+}
+
+export async function generateMetadata(): Promise<Metadata> {
+  return { ...metadata, alternates: await localizedAlternates("/privacy") }
 }
 
 export default async function PrivacyPage() {

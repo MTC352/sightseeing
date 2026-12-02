@@ -12,10 +12,11 @@ import {
   ChevronRight, ArrowRight, Zap, Leaf, Key,
 } from "lucide-react"
 import type { Metadata } from "next"
+import { localizedAlternates } from "@/lib/i18n/metadata"
 import { EditableBox, EditableColumns } from "@/components/editable-layout"
 import { layoutSlug } from "@/lib/page-layout"
 
-export const metadata: Metadata = {
+const metadata: Metadata = {
   title: "Car Rental Luxembourg | Best Deals from €39/day | sightseeing.lu",
   description:
     "Compare and book car rentals in Luxembourg from €39/day. Airport pickup at LUX Findel, free cancellation, unlimited mileage. Europcar, Hertz, Sixt and more.",
@@ -25,6 +26,10 @@ export const metadata: Metadata = {
     description: "Compare top car rental companies in Luxembourg. Airport pickup, free cancellation, unlimited mileage.",
     images: ["/images/cars-hero.jpg"],
   },
+}
+
+export async function generateMetadata(): Promise<Metadata> {
+  return { ...metadata, alternates: await localizedAlternates("/cars") }
 }
 
 // ─── Data ──────────────────────────────────────────────────────────────────

@@ -35,6 +35,13 @@ export async function translateMeta(
   return { title: pick(fields.title), description: pick(fields.description) }
 }
 
+/** Self canonical + hreflang for a locale-free route path, for pages that keep
+ *  their own static title/description. Without it a page inherits the root
+ *  layout's canonical — the homepage. */
+export async function localizedAlternates(path: string): Promise<Metadata["alternates"]> {
+  return buildAlternates(path, await getRequestLocale(), BASE)
+}
+
 /** Build locale-aware Metadata (translated title/description + canonical +
  *  hreflang + OG) for a locale-free route path. Spread into a page's own
  *  metadata to add page-specific fields (images, keywords, etc.). */

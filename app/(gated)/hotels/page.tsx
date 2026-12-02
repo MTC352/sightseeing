@@ -11,10 +11,11 @@ import {
   Shield, Award, Clock, HeartHandshake, ChevronDown, ArrowRight, Sparkles,
 } from "lucide-react"
 import type { Metadata } from "next"
+import { localizedAlternates } from "@/lib/i18n/metadata"
 import { EditableBox, EditableColumns } from "@/components/editable-layout"
 import { layoutSlug } from "@/lib/page-layout"
 
-export const metadata: Metadata = {
+const metadata: Metadata = {
   title: "Hotels in Luxembourg | Best Rates – sightseeing.lu",
   description:
     "Find the best hotels in Luxembourg. Compare luxury city hotels, boutique stays, countryside retreats and budget hostels. Book with confidence — best price guarantee.",
@@ -28,6 +29,10 @@ export const metadata: Metadata = {
     description: "Discover hand-picked hotels across the Grand Duchy. Book city centre stays, countryside retreats, and everything in between.",
     images: [{ url: "/images/hotels-hero.jpg" }],
   },
+}
+
+export async function generateMetadata(): Promise<Metadata> {
+  return { ...metadata, alternates: await localizedAlternates("/hotels") }
 }
 
 /* ── Data ── */

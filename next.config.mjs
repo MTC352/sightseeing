@@ -7,6 +7,10 @@ const nextConfig = {
   },
   // Keep heavy Node-only packages out of the client/edge bundle
   serverExternalPackages: ["pdfkit", "canvas"],
+  // proxy.ts handles `/path/` itself (one 301 straight to the final URL, even
+  // when the old URL also needs a legacy redirect). Next's built-in 308 runs
+  // before the proxy and would add a second hop.
+  skipTrailingSlashRedirect: true,
   // Requests pass through proxy.ts, which otherwise truncates bodies at 10MB.
   // Raise to the upload hard ceiling (HARD_MAX_MB in lib/file-rules.ts) so the
   // configurable per-user/global size rules are actually reachable.

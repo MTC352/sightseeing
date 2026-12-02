@@ -6,12 +6,17 @@ import {
   ChevronRight, Shield, HeadphonesIcon, MapPin,
 } from "lucide-react"
 import type { Metadata } from "next"
+import { localizedAlternates } from "@/lib/i18n/metadata"
 import { EditableBox, EditableColumns } from "@/components/editable-layout"
 
-export const metadata: Metadata = {
+const metadata: Metadata = {
   title: "Emergency & 24/7 Support | sightseeing.lu",
   description:
     "Need urgent help? Reach our 24/7 emergency line or business support team. Contact details, business hours, and quick links for trip-related assistance.",
+}
+
+export async function generateMetadata(): Promise<Metadata> {
+  return { ...metadata, alternates: await localizedAlternates("/emergency") }
 }
 
 const BUSINESS_HOURS = [

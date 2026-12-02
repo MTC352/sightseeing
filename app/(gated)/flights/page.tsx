@@ -12,10 +12,11 @@ import {
   Wifi, Zap, Globe, ChevronRight, Luggage,
 } from "lucide-react"
 import type { Metadata } from "next"
+import { localizedAlternates } from "@/lib/i18n/metadata"
 import { EditableBox, EditableColumns } from "@/components/editable-layout"
 import { layoutSlug } from "@/lib/page-layout"
 
-export const metadata: Metadata = {
+const metadata: Metadata = {
   title: "Flights to Luxembourg | Compare & Book Cheap Airfare | sightseeing.lu",
   description:
     "Find and book the cheapest flights to Luxembourg Airport (LUX). Compare airfare from London, Paris, Amsterdam, Frankfurt & more. Best price guarantee.",
@@ -27,6 +28,10 @@ export const metadata: Metadata = {
       "Search hundreds of airlines and travel sites to find the best deals on flights to Luxembourg. Compare prices, schedules and book securely.",
     images: ["/images/flights-hero.jpg"],
   },
+}
+
+export async function generateMetadata(): Promise<Metadata> {
+  return { ...metadata, alternates: await localizedAlternates("/flights") }
 }
 
 // ─── Data ──────────────────────────────────────────────────────────────────

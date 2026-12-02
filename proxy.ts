@@ -5,6 +5,7 @@ import { canAccessPath } from "@/lib/admin-permissions"
 import { PATHNAME_HEADER, PATHNAME_SIG_HEADER, signPathname } from "@/lib/site-protection"
 import { classifyLocaleRequest, addLocale, type Locale } from "@/lib/i18n/routing"
 import { LANG_COOKIE } from "@/lib/i18n/config"
+import { matchLegacyRedirect } from "@/lib/seo/legacy-redirects"
 
 const PUBLIC_AUTH_PATHS = [
   "/admin/login",
@@ -16,6 +17,15 @@ const PUBLIC_AUTH_PATHS = [
 // WordPress-style slugs are kebab text and never match these, so this only ever
 // fires for old/canonical id links — never for real slug URLs.
 const LEGACY_TRIP_ID = /^(?:tcms_\d+|\d+)$/
+
+/** Absolute URL for `pathname` on this request's origin, query kept. Built from
+ *  request.url, not nextUrl.clone(): with skipTrailingSlashRedirect the clone
+ *  re-appends the incoming URL's trailing slash to whatever path is set. */
+function urlFor(request: NextRequest, pathname: string): URL {
+  const url = new URL(request.url)
+  url.pathname = pathname
+  return url
+}
 
 // ── Blog migration redirect map (cached) ──────────────────────────────────
 // Old blog posts were indexed at root URLs (`/BLOG-title`); the new site serves
@@ -102,14 +112,36 @@ export async function proxy(request: NextRequest) {
     return NextResponse.redirect(target, 301)
   }
   const locale: Locale = localeDecision.kind === "rewrite" ? localeDecision.locale : "en"
-  const pathname = localeDecision.kind === "rewrite" ? localeDecision.path : rawPathname
+  const localePath = localeDecision.kind === "rewrite" ? localeDecision.path : rawPathname
+
+  // ── Trailing slash ──────────────────────────────────────────────────────
+  // next.config sets skipTrailingSlashRedirect, so `/path/` reaches us intact.
+  // Every check below runs on the slash-less path and redirects straight to
+  // the final URL; only when none of them matches does `/path/` get its own
+  // 301 to `/path` (bottom of this block). One hop, never a chain.
+  const hadTrailingSlash = rawPathname.length > 1 && rawPathname.endsWith("/")
+  const pathname = hadTrailingSlash ? localePath.replace(/\/+$/, "") || "/" : localePath
+  const isRead = request.method === "GET" || request.method === "HEAD"
+
+  // ── Legacy WordPress URLs (SEO 301 / 410) ───────────────────────────────
+  // The committed old → new map from the Search Console export.
+  if (isRead && !pathname.startsWith("/admin") && !pathname.startsWith("/api")) {
+    const rule = matchLegacyRedirect(pathname)
+    if (rule?.status === 410) {
+      return new NextResponse("Gone", { status: 410, headers: { "content-type": "text/plain; charset=utf-8" } })
+    }
+    if (rule) {
+      const target = urlFor(request, addLocale(rule.to, locale))
+      return NextResponse.redirect(target, 301)
+    }
+  }
 
   // ── Blog migration redirect (SEO 301) ───────────────────────────────────
   // Serve a true edge 301 for old blog URLs BEFORE the request 404s, so Google
   // ranking transfers. Only GET/HEAD navigations to non-admin/api/trip content
   // paths are candidates; the reserved-route guard lives in the compiled map.
   if (
-    (request.method === "GET" || request.method === "HEAD") &&
+    isRead &&
     !pathname.startsWith("/admin") &&
     !pathname.startsWith("/api") &&
     !pathname.startsWith("/trip/") &&
@@ -119,8 +151,7 @@ export async function proxy(request: NextRequest) {
     const norm = pathname.length > 1 ? pathname.replace(/\/+$/, "").toLowerCase() : pathname
     const hit = (await getRedirectMap()).get(norm)
     if (hit) {
-      const target = request.nextUrl.clone()
-      target.pathname = addLocale(hit.to, locale)
+      const target = urlFor(request, addLocale(hit.to, locale))
       return NextResponse.redirect(target, hit.status || 301)
     }
   }
@@ -143,8 +174,7 @@ export async function proxy(request: NextRequest) {
           if (res.ok) {
             const { slug } = (await res.json()) as { slug: string | null }
             if (slug && slug !== seg) {
-              const target = request.nextUrl.clone()
-              target.pathname = addLocale(`/trip/${slug}`, locale)
+              const target = urlFor(request, addLocale(`/trip/${slug}`, locale))
               return NextResponse.redirect(target, 308)
             }
           }
@@ -158,12 +188,17 @@ export async function proxy(request: NextRequest) {
         // and fall through to render normally.
         const canonical = (await getTripAliasMap()).get(seg)
         if (canonical && canonical !== seg) {
-          const target = request.nextUrl.clone()
-          target.pathname = addLocale(`/trip/${canonical}`, locale)
+          const target = urlFor(request, addLocale(`/trip/${canonical}`, locale))
           return NextResponse.redirect(target, 308)
         }
       }
     }
+  }
+
+  if (hadTrailingSlash) {
+    const target = urlFor(request, addLocale(pathname, locale))
+    // 308 keeps the method and body for non-GET requests (e.g. a POST form).
+    return NextResponse.redirect(target, isRead ? 301 : 308)
   }
 
   // ── Admin auth guard ────────────────────────────────────────────────────
@@ -255,5 +290,7 @@ export const config = {
   // / `Link` headers, which are redundant with the layout's robots metadata.
   matcher: [
     "/((?!_next/static|_next/image|favicon\\.ico|images/|.*\\.svg$|.*\\.png$|.*\\.jpg$).+)",
+    // Old WordPress media (incl. .jpg/.png) must reach the legacy 410 rule.
+    "/wp-content/:path*",
   ],
 }

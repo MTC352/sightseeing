@@ -1,4 +1,5 @@
 import type { Metadata } from "next"
+import { localizedAlternates } from "@/lib/i18n/metadata"
 import { Navbar } from "@/components/site-navbar"
 import { SiteFooter } from "@/components/site-footer"
 import { Radio } from "lucide-react"
@@ -10,10 +11,14 @@ import { EditableBox } from "@/components/editable-layout"
 // prerender it without a reachable database.
 export const dynamic = "force-dynamic"
 
-export const metadata: Metadata = {
+const metadata: Metadata = {
   title: "Live Tracking | sightseeing.lu",
   description:
     "Track our Luxembourg sightseeing bus and train tours in real time. Follow the live position of each tour on the map as it travels its route.",
+}
+
+export async function generateMetadata(): Promise<Metadata> {
+  return { ...metadata, alternates: await localizedAlternates("/live-tracking") }
 }
 
 export default async function LiveTrackingPage() {

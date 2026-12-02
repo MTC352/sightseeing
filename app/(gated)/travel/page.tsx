@@ -11,10 +11,11 @@ import {
   BadgeCheck, Headphones, CreditCard, Zap, TrainFront,
 } from "lucide-react"
 import type { Metadata } from "next"
+import { localizedAlternates } from "@/lib/i18n/metadata"
 import { EditableBox, EditableColumns } from "@/components/editable-layout"
 import { layoutSlug } from "@/lib/page-layout"
 
-export const metadata: Metadata = {
+const metadata: Metadata = {
   title: "Vacation Agregator — Flights, Trains, Hotels & Car Rentals | sightseeing.lu",
   description: "Compare and book flights, trains, hotels and car rentals to Luxembourg — all in one place. Best price guarantee with sightseeing.lu.",
   openGraph: {
@@ -22,6 +23,10 @@ export const metadata: Metadata = {
     description: "Your complete vacation booking hub for Luxembourg. Flights, trains, hotels, and car rentals in one place.",
     images: ["/images/travel-hero.jpg"],
   },
+}
+
+export async function generateMetadata(): Promise<Metadata> {
+  return { ...metadata, alternates: await localizedAlternates("/travel") }
 }
 
 // ─── Data ──────────────────────────────────────────────────────────────────

@@ -13,10 +13,11 @@ import {
   Users, Wifi, Coffee,
 } from "lucide-react"
 import type { Metadata } from "next"
+import { localizedAlternates } from "@/lib/i18n/metadata"
 import { EditableBox, EditableColumns } from "@/components/editable-layout"
 import { layoutSlug } from "@/lib/page-layout"
 
-export const metadata: Metadata = {
+const metadata: Metadata = {
   title: "Trains to Luxembourg | Compare & Book Rail Tickets | sightseeing.lu",
   description:
     "Book train tickets to Luxembourg from Paris, Brussels, Frankfurt & Amsterdam. High-speed Thalys, TGV & ICE connections. Compare prices and travel times.",
@@ -26,6 +27,10 @@ export const metadata: Metadata = {
     description: "High-speed rail connections from major European cities. Compare Thalys, TGV & ICE schedules and prices.",
     images: ["/images/trains-hero.jpg"],
   },
+}
+
+export async function generateMetadata(): Promise<Metadata> {
+  return { ...metadata, alternates: await localizedAlternates("/trains") }
 }
 
 // ─── Data ──────────────────────────────────────────────────────────────────
